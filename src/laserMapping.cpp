@@ -77,6 +77,7 @@ float res_last[100000] = {0.0};
 float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 double time_diff_lidar_to_imu = 0.0;
+double imu_acc_scale = 1.0, imu_gyro_scale = 1.0;
 
 mutex mtx_buffer;
 condition_variable sig_buffer;
@@ -345,6 +346,13 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
         msg->header.stamp = \
         ros::Time().fromSec(timediff_lidar_wrt_imu + msg_in->header.stamp.toSec());
     }
+
+    msg->linear_acceleration.x *= imu_acc_scale;
+    msg->linear_acceleration.y *= imu_acc_scale;
+    msg->linear_acceleration.z *= imu_acc_scale;
+    msg->angular_velocity.x *= imu_gyro_scale;
+    msg->angular_velocity.y *= imu_gyro_scale;
+    msg->angular_velocity.z *= imu_gyro_scale;
 
     double timestamp = msg->header.stamp.toSec();
 
@@ -768,6 +776,8 @@ int main(int argc, char** argv)
     nh.param<string>("common/imu_topic", imu_topic,"/livox/imu");
     nh.param<bool>("common/time_sync_en", time_sync_en, false);
     nh.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
+    nh.param<double>("common/imu_acc_scale", imu_acc_scale, 1.0);
+    nh.param<double>("common/imu_gyro_scale", imu_gyro_scale, 1.0);
     nh.param<double>("filter_size_corner",filter_size_corner_min,0.5);
     nh.param<double>("filter_size_surf",filter_size_surf_min,0.5);
     nh.param<double>("filter_size_map",filter_size_map_min,0.5);
@@ -794,6 +804,7 @@ int main(int argc, char** argv)
 
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
+    ROS_INFO("IMU scale: acc=%lf, gyro=%lf", imu_acc_scale, imu_gyro_scale);
     
     path.header.stamp    = ros::Time::now();
     path.header.frame_id ="camera_init";

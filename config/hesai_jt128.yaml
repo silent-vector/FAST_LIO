@@ -1,0 +1,37 @@
+common:
+    lid_topic:  "/lidar_points"
+    imu_topic:  "/lidar_imu"
+    time_sync_en: false
+    time_offset_lidar_to_imu: 0.0
+    imu_acc_scale: 9.80665       # JT128 driver publishes acceleration in g; FAST-LIO expects m/s^2.
+    imu_gyro_scale: 0.017453292519943295 # JT128 driver publishes angular velocity in deg/s; FAST-LIO expects rad/s.
+
+preprocess:
+    lidar_type: 5                # 5: Hesai JT128
+    scan_line: 128               # Number of scan lines.
+    scan_rate: 10                # JT128 handler no longer estimates time from scan rate; keep this only as nominal metadata.
+    timestamp_unit: 0            # Ignored by JT128 handler; PointCloud2 timestamp is read as seconds directly.
+    blind: 0.5
+
+mapping:
+    acc_cov: 0.1
+    gyr_cov: 0.1
+    b_acc_cov: 0.0001
+    b_gyr_cov: 0.0001
+    fov_degree:    180
+    det_range:     100.0
+    extrinsic_est_en:  false
+    extrinsic_T: [ -0.00862, 0.00914, 0.03916] # JT128 manual Fig.5: LiDAR origin expressed in IMU frame.
+    extrinsic_R: [ 1, 0, 0,
+                   0, 1, 0,
+                   0, 0, 1]
+
+publish:
+    path_en:  false
+    scan_publish_en:  true
+    dense_publish_en: true
+    scan_bodyframe_pub_en: true
+
+pcd_save:
+    pcd_save_en: true
+    interval: -1

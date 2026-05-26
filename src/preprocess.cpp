@@ -78,6 +78,10 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
     velodyne_handler(msg);
     break;
 
+  case HESAI_JT128:
+    hesai_jt128_handler(msg);
+    break;
+
   case MARSIM:
     sim_handler(msg);
     break;
@@ -451,6 +455,141 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
             pl_surf.points.push_back(added_pt);
           }
         }
+      }
+    }
+}
+
+void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
+{
+    static constexpr double kJt128FiretimeUs[128] = {
+      95.18, 23.24, 98.22, 20.20, 101.26, 17.16, 104.30, 14.12,
+      77.28, 92.14, 74.24, 89.10, 71.20, 86.06, 68.16, 83.02,
+      50.26, 11.08, 47.22, 8.04, 44.18, 5.00, 41.14, 1.96,
+      65.12, 105.82, 62.08, 102.78, 59.04, 99.74, 56.00, 96.70,
+      38.10, 24.76, 35.06, 21.72, 32.02, 18.68, 28.98, 15.64,
+      78.80, 93.66, 75.76, 90.62, 72.72, 87.58, 69.68, 84.54,
+      51.78, 12.60, 48.74, 9.56, 45.70, 6.52, 42.66, 3.48,
+      66.64, 103.54, 63.60, 100.50, 60.56, 97.46, 57.52, 94.42,
+      39.62, 22.48, 36.58, 19.44, 33.54, 16.40, 30.50, 13.36,
+      76.52, 91.38, 73.48, 88.34, 70.44, 85.30, 67.40, 82.26,
+      49.50, 10.32, 46.46, 7.28, 43.42, 4.24, 40.38, 1.20,
+      64.36, 105.06, 61.32, 102.02, 58.28, 98.98, 55.24, 95.94,
+      37.34, 24.00, 34.30, 20.96, 31.26, 17.92, 28.22, 14.88,
+      78.04, 92.90, 75.00, 89.86, 71.96, 86.82, 68.92, 83.78,
+      51.02, 11.84, 47.98, 8.80, 44.94, 5.76, 41.90, 2.72,
+      65.88, 62.84, 59.80, 56.76, 38.86, 35.82, 32.78, 29.74
+    };
+
+    pl_surf.clear();
+    pl_corn.clear();
+    pl_full.clear();
+
+    pcl::PointCloud<hesai_jt128_ros::Point> pl_orig;
+    pcl::fromROSMsg(*msg, pl_orig);
+    const int plsize = pl_orig.points.size();
+    if (plsize == 0) return;
+
+    pl_surf.reserve(plsize);
+    const int filter_num = point_filter_num > 0 ? point_filter_num : 1;
+
+    double time_head = 0.0;
+    for (int i = 0; i < plsize; i++)
+    {
+      const auto &pt = pl_orig.points[i];
+      if (std::isfinite(pt.timestamp) && pt.timestamp > 0.0)
+      {
+        time_head = pt.timestamp;
+        break;
+      }
+    }
+
+    if (time_head <= 0.0)
+    {
+      ROS_WARN_THROTTLE(1.0, "Hesai JT128 point cloud has no valid timestamp field, skip this scan.");
+      return;
+    }
+
+    given_offset_time = true;
+    const bool timestamp_is_absolute = time_head > 1.0;
+
+    auto fill_point = [&](const hesai_jt128_ros::Point &src, PointType &dst, int &layer) -> bool
+    {
+      layer = src.ring;
+      if (layer < 0 || layer >= N_SCANS || layer >= 128) return false;
+      if (!std::isfinite(src.timestamp) || src.timestamp <= 0.0) return false;
+
+      dst.x = src.x;
+      dst.y = src.y;
+      dst.z = src.z;
+      dst.intensity = src.intensity;
+      dst.normal_x = 0;
+      dst.normal_y = 0;
+      dst.normal_z = 0;
+
+      const double dist = dst.x * dst.x + dst.y * dst.y + dst.z * dst.z;
+      if (dist < blind * blind || !std::isfinite(dst.x) || !std::isfinite(dst.y) || !std::isfinite(dst.z))
+      {
+        return false;
+      }
+
+      const double t_rel = timestamp_is_absolute ? (src.timestamp - time_head) : src.timestamp;
+      dst.curvature = t_rel * 1000.0 + kJt128FiretimeUs[layer] * 1.0e-3; // FAST-LIO stores per-point time in ms.
+      if (dst.curvature < 0.0) dst.curvature = 0.0;
+
+      return true;
+    };
+
+    if (feature_enabled)
+    {
+      for (int i = 0; i < N_SCANS; i++)
+      {
+        pl_buff[i].clear();
+        pl_buff[i].reserve(plsize);
+      }
+
+      for (int i = 0; i < plsize; i++)
+      {
+        PointType added_pt;
+        int layer = 0;
+        if (!fill_point(pl_orig.points[i], added_pt, layer)) continue;
+        pl_buff[layer].points.push_back(added_pt);
+      }
+
+      for (int j = 0; j < N_SCANS; j++)
+      {
+        PointCloudXYZI &pl = pl_buff[j];
+        int linesize = pl.size();
+        if (linesize < 2) continue;
+        vector<orgtype> &types = typess[j];
+        types.clear();
+        types.resize(linesize);
+        linesize--;
+        for (uint i = 0; i < linesize; i++)
+        {
+          types[i].range = sqrt(pl[i].x * pl[i].x + pl[i].y * pl[i].y);
+          vx = pl[i].x - pl[i + 1].x;
+          vy = pl[i].y - pl[i + 1].y;
+          vz = pl[i].z - pl[i + 1].z;
+          types[i].dista = vx * vx + vy * vy + vz * vz;
+        }
+        types[linesize].range = sqrt(pl[linesize].x * pl[linesize].x + pl[linesize].y * pl[linesize].y);
+        give_feature(pl, types);
+      }
+    }
+    else
+    {
+      int valid_num = 0;
+      for (int i = 0; i < plsize; i++)
+      {
+        PointType added_pt;
+        int layer = 0;
+        if (!fill_point(pl_orig.points[i], added_pt, layer)) continue;
+
+        if (valid_num % filter_num == 0)
+        {
+          pl_surf.points.push_back(added_pt);
+        }
+        valid_num++;
       }
     }
 }
