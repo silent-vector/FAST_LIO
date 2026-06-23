@@ -49,6 +49,9 @@ void Preprocess::process(const livox_ros_driver2::CustomMsg::ConstPtr &msg, Poin
 
 void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
 {
+  jt128_timing_valid_ = false;
+  jt128_scan_begin_time_ = 0.0;
+  jt128_scan_end_time_ = 0.0;
   switch (time_unit)
   {
     case SEC:
@@ -461,7 +464,12 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
 
 void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
 {
-    static constexpr double kJt128FiretimeUs[128] = {
+    static constexpr int kJt128Channels = 128;
+    static constexpr int kJt128BlocksPerPacket = 2;
+    static constexpr int kJt128PointsPerPacket = kJt128Channels * kJt128BlocksPerPacket;
+    static constexpr double kJt128LastBlockOffsetUs = -1888.0;
+    static constexpr double kJt128BlockIntervalUs = 111.0;
+    static constexpr double kJt128FiretimeUs[kJt128Channels] = {
       95.18, 23.24, 98.22, 20.20, 101.26, 17.16, 104.30, 14.12,
       77.28, 92.14, 74.24, 89.10, 71.20, 86.06, 68.16, 83.02,
       50.26, 11.08, 47.22, 8.04, 44.18, 5.00, 41.14, 1.96,
@@ -489,30 +497,91 @@ void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &m
     const int plsize = pl_orig.points.size();
     if (plsize == 0) return;
 
-    pl_surf.reserve(plsize);
-    const int filter_num = point_filter_num > 0 ? point_filter_num : 1;
-
-    double time_head = 0.0;
-    for (int i = 0; i < plsize; i++)
+    if (N_SCANS != kJt128Channels)
     {
-      const auto &pt = pl_orig.points[i];
-      if (std::isfinite(pt.timestamp) && pt.timestamp > 0.0)
-      {
-        time_head = pt.timestamp;
-        break;
-      }
-    }
-
-    if (time_head <= 0.0)
-    {
-      ROS_WARN_THROTTLE(1.0, "Hesai JT128 point cloud has no valid timestamp field, skip this scan.");
+      ROS_WARN_THROTTLE(1.0, "Hesai JT128 requires preprocess/scan_line=128, got %d; skip this scan.", N_SCANS);
       return;
     }
 
-    given_offset_time = true;
-    const bool timestamp_is_absolute = time_head > 1.0;
+    struct Jt128ScanTimes {
+      std::vector<double> point_times_sec;
+      double begin_time_sec = 0.0;
+      double end_time_sec = 0.0;
+    };
 
-    auto fill_point = [&](const hesai_jt128_ros::Point &src, PointType &dst, int &layer) -> bool
+    // The current JT128 driver emits one UDP packet as
+    // [block 0: ring 0..127][block 1: ring 0..127] with one timestamp.
+    auto reconstruct_scan_times = [&](Jt128ScanTimes &scan_times, std::string &error) -> bool
+    {
+      scan_times.point_times_sec.resize(plsize);
+      bool have_point_time = false;
+      int group_start = 0;
+      while (group_start < plsize)
+      {
+        const double packet_timestamp = pl_orig.points[group_start].timestamp;
+        if (!std::isfinite(packet_timestamp) || packet_timestamp <= 0.0)
+        {
+          error = "invalid packet timestamp";
+          return false;
+        }
+
+        int group_end = group_start + 1;
+        while (group_end < plsize && pl_orig.points[group_end].timestamp == packet_timestamp)
+        {
+          ++group_end;
+        }
+        if (group_end - group_start != kJt128PointsPerPacket)
+        {
+          error = "timestamp group does not contain exactly 256 points";
+          return false;
+        }
+
+        for (int packet_point = 0; packet_point < kJt128PointsPerPacket; ++packet_point)
+        {
+          const int ring = pl_orig.points[group_start + packet_point].ring;
+          if (ring != packet_point % kJt128Channels)
+          {
+            error = "ring order is not [0..127][0..127]";
+            return false;
+          }
+
+          const int block_index = packet_point / kJt128Channels;
+          const double block_offset_us = kJt128LastBlockOffsetUs -
+              kJt128BlockIntervalUs * (kJt128BlocksPerPacket - block_index - 1);
+          const double point_time = packet_timestamp +
+              (block_offset_us + kJt128FiretimeUs[ring]) * 1.0e-6;
+          scan_times.point_times_sec[group_start + packet_point] = point_time;
+          if (!have_point_time)
+          {
+            scan_times.begin_time_sec = point_time;
+            scan_times.end_time_sec = point_time;
+            have_point_time = true;
+          }
+          else
+          {
+            scan_times.begin_time_sec = std::min(scan_times.begin_time_sec, point_time);
+            scan_times.end_time_sec = std::max(scan_times.end_time_sec, point_time);
+          }
+        }
+        group_start = group_end;
+      }
+      return have_point_time && scan_times.end_time_sec >= scan_times.begin_time_sec;
+    };
+
+    Jt128ScanTimes scan_times;
+    std::string timing_error;
+    if (!reconstruct_scan_times(scan_times, timing_error))
+    {
+      ROS_WARN_THROTTLE(1.0, "Invalid Hesai JT128 point layout, skip this scan: %s", timing_error.c_str());
+      return;
+    }
+
+    pl_surf.reserve(plsize);
+    const int filter_num = point_filter_num > 0 ? point_filter_num : 1;
+    given_offset_time = true;
+
+    auto fill_point = [&](const hesai_jt128_ros::Point &src, const double point_time,
+                          PointType &dst, int &layer) -> bool
     {
       layer = src.ring;
       if (layer < 0 || layer >= N_SCANS || layer >= 128) return false;
@@ -532,8 +601,7 @@ void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &m
         return false;
       }
 
-      const double t_rel = timestamp_is_absolute ? (src.timestamp - time_head) : src.timestamp;
-      dst.curvature = t_rel * 1000.0 + kJt128FiretimeUs[layer] * 1.0e-3; // FAST-LIO stores per-point time in ms.
+      dst.curvature = (point_time - scan_times.begin_time_sec) * 1000.0;
       if (dst.curvature < 0.0) dst.curvature = 0.0;
 
       return true;
@@ -551,7 +619,7 @@ void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &m
       {
         PointType added_pt;
         int layer = 0;
-        if (!fill_point(pl_orig.points[i], added_pt, layer)) continue;
+        if (!fill_point(pl_orig.points[i], scan_times.point_times_sec[i], added_pt, layer)) continue;
         pl_buff[layer].points.push_back(added_pt);
       }
 
@@ -583,7 +651,7 @@ void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &m
       {
         PointType added_pt;
         int layer = 0;
-        if (!fill_point(pl_orig.points[i], added_pt, layer)) continue;
+        if (!fill_point(pl_orig.points[i], scan_times.point_times_sec[i], added_pt, layer)) continue;
 
         if (valid_num % filter_num == 0)
         {
@@ -592,6 +660,16 @@ void Preprocess::hesai_jt128_handler(const sensor_msgs::PointCloud2::ConstPtr &m
         valid_num++;
       }
     }
+
+    if (pl_surf.empty())
+    {
+      ROS_WARN_THROTTLE(1.0, "Hesai JT128 scan has no valid points after preprocessing, skip this scan.");
+      return;
+    }
+
+    jt128_scan_begin_time_ = scan_times.begin_time_sec;
+    jt128_scan_end_time_ = scan_times.end_time_sec;
+    jt128_timing_valid_ = true;
 }
 
 void Preprocess::sim_handler(const sensor_msgs::PointCloud2::ConstPtr &msg) {

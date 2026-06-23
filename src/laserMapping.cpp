@@ -104,6 +104,7 @@ vector<PointVector>  Nearest_Points;
 vector<double>       extrinT(3, 0.0);
 vector<double>       extrinR(9, 0.0);
 deque<double>                     time_buffer;
+deque<double>                     jt128_lidar_end_time_buffer;
 deque<PointCloudXYZI::Ptr>        lidar_buffer;
 deque<sensor_msgs::Imu::ConstPtr> imu_buffer;
 
@@ -300,6 +301,39 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
     sig_buffer.notify_all();
 }
 
+void hesai_jt128_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
+{
+    mtx_buffer.lock();
+    double preprocess_start_time = omp_get_wtime();
+
+    PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
+    p_pre->process(msg, ptr);
+    if (!p_pre->has_valid_jt128_timing())
+    {
+        mtx_buffer.unlock();
+        return;
+    }
+
+    const double lidar_begin_time = p_pre->jt128_scan_begin_time();
+    const double lidar_end_time_for_scan = p_pre->jt128_scan_end_time();
+    if (lidar_begin_time < last_timestamp_lidar)
+    {
+        ROS_ERROR("JT128 lidar loop back, clear buffers");
+        lidar_buffer.clear();
+        time_buffer.clear();
+        jt128_lidar_end_time_buffer.clear();
+    }
+
+    scan_count ++;
+    lidar_buffer.push_back(ptr);
+    time_buffer.push_back(lidar_begin_time);
+    jt128_lidar_end_time_buffer.push_back(lidar_end_time_for_scan);
+    last_timestamp_lidar = lidar_begin_time;
+    s_plot11[scan_count] = omp_get_wtime() - preprocess_start_time;
+    mtx_buffer.unlock();
+    sig_buffer.notify_all();
+}
+
 double timediff_lidar_wrt_imu = 0.0;
 bool   timediff_set_flg = false;
 void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg) 
@@ -387,8 +421,24 @@ bool sync_packages(MeasureGroup &meas)
         meas.lidar = lidar_buffer.front();
         meas.lidar_beg_time = time_buffer.front();
 
-
-        if (meas.lidar->points.size() <= 1) // time too little
+        if (lidar_type == HESAI_JT128)
+        {
+            if (jt128_lidar_end_time_buffer.empty())
+            {
+                ROS_ERROR("JT128 lidar timing buffer is out of sync");
+                return false;
+            }
+            lidar_end_time = jt128_lidar_end_time_buffer.front();
+            const double scan_time = lidar_end_time - meas.lidar_beg_time;
+            if (scan_time <= 0.0)
+            {
+                ROS_ERROR("Invalid JT128 scan time: %.9f s", scan_time);
+                return false;
+            }
+            scan_num ++;
+            lidar_mean_scantime += (scan_time - lidar_mean_scantime) / scan_num;
+        }
+        else if (meas.lidar->points.size() <= 1) // time too little
         {
             lidar_end_time = meas.lidar_beg_time + lidar_mean_scantime;
             ROS_WARN("Too few input point cloud!\n");
@@ -429,6 +479,9 @@ bool sync_packages(MeasureGroup &meas)
 
     lidar_buffer.pop_front();
     time_buffer.pop_front();
+    if (lidar_type == HESAI_JT128) {
+        jt128_lidar_end_time_buffer.pop_front();
+    }
     lidar_pushed = false;
     return true;
 }
@@ -861,9 +914,13 @@ int main(int argc, char** argv)
         cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
 
     /*** ROS subscribe initialization ***/
-    ros::Subscriber sub_pcl = p_pre->lidar_type == AVIA ? \
-        nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
-        nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
+    ros::Subscriber sub_pcl;
+    if (p_pre->lidar_type == AVIA)
+        sub_pcl = nh.subscribe(lid_topic, 200000, livox_pcl_cbk);
+    else if (p_pre->lidar_type == HESAI_JT128)
+        sub_pcl = nh.subscribe(lid_topic, 200000, hesai_jt128_pcl_cbk);
+    else
+        sub_pcl = nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);

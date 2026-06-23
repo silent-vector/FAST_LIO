@@ -113,6 +113,9 @@ class Preprocess
   void process(const livox_ros_driver2::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out);
   void set(bool feat_en, int lid_type, double bld, int pfilt_num);
+  bool has_valid_jt128_timing() const { return jt128_timing_valid_; }
+  double jt128_scan_begin_time() const { return jt128_scan_begin_time_; }
+  double jt128_scan_end_time() const { return jt128_scan_end_time_; }
 
   // sensor_msgs::PointCloud2::ConstPtr pointcloud;
   PointCloudXYZI pl_full, pl_corn, pl_surf;
@@ -122,6 +125,9 @@ class Preprocess
   int lidar_type, point_filter_num, N_SCANS, SCAN_RATE, time_unit;
   double blind;
   bool feature_enabled, given_offset_time;
+  bool jt128_timing_valid_ = false;
+  double jt128_scan_begin_time_ = 0.0;
+  double jt128_scan_end_time_ = 0.0;
   ros::Publisher pub_full, pub_surf, pub_corn;
     
 
